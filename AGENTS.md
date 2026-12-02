@@ -8,3 +8,5 @@
 > Commits you push to the connected branch sync back to Lovable and show up in
 > the editor, so keep the branch in a working state.
 <!-- LOVABLE:END -->
+
+- Public repository reads may use a brief shared cache only for published, non-user-specific data, because server instances can reuse module state.

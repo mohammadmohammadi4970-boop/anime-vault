@@ -1,5 +1,6 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
 
+import heroPrimary from "@/assets/hero-primary.jpg";
 import { ClipGrid } from "@/components/site/ClipCard";
 import { HeroCarousel, pickFeatured } from "@/components/site/HeroCarousel";
 import { PromoBanner } from "@/components/site/PromoBanner";
@@ -15,6 +16,7 @@ import {
 
 export const Route = createFileRoute("/")({
   head: () => ({
+    links: [{ rel: "preload", as: "image", href: heroPrimary, fetchpriority: "high" }],
     meta: [
       { title: "Kuragawa Clips — Anime clips. Higher standards." },
       {

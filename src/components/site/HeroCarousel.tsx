@@ -35,8 +35,10 @@ export function HeroCarousel({
   ];
 
   const [active, setActive] = useState(0);
+  const [loadedSlides, setLoadedSlides] = useState<Set<number>>(() => new Set([0]));
   const [paused, setPaused] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
+  const [smallScreen, setSmallScreen] = useState(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -48,14 +50,26 @@ export function HeroCarousel({
   }, []);
 
   useEffect(() => {
-    if (paused || reduceMotion || slides.length < 2) return;
+    const mq = window.matchMedia("(max-width: 767px)");
+    const onChange = () => setSmallScreen(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    if (paused || reduceMotion || smallScreen || slides.length < 2) return;
     timerRef.current = setInterval(() => {
       setActive((i) => (i + 1) % slides.length);
     }, AUTO_ADVANCE_MS);
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [paused, reduceMotion, slides.length]);
+  }, [paused, reduceMotion, smallScreen, slides.length]);
+
+  useEffect(() => {
+    setLoadedSlides((loaded) => new Set([...loaded, active]));
+  }, [active]);
 
   const slide = slides[active]!;
   const goPrev = () => setActive((i) => (i - 1 + slides.length) % slides.length);
@@ -78,8 +92,11 @@ export function HeroCarousel({
         {slides.map((s, i) => (
           <img
             key={s.kind === "brand" ? "brand" : s.anime.id}
-            src={s.kind === "brand" ? heroPrimary : s.anime.artwork}
+            src={loadedSlides.has(i) ? (s.kind === "brand" ? heroPrimary : s.anime.artwork) : undefined}
             alt=""
+            loading={i === active ? "eager" : "lazy"}
+            decoding="async"
+            fetchPriority={i === active ? "high" : "low"}
             className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-1000 ${
               i === active ? "opacity-100" : "opacity-0"
             }`}
@@ -109,7 +126,7 @@ export function HeroCarousel({
         </div>
       )}
 
-      <div className="relative mx-auto flex min-h-[600px] max-w-7xl items-center px-4 py-16 sm:px-6 lg:min-h-[640px] lg:px-8 lg:py-24">
+      <div className="relative mx-auto flex min-h-[480px] max-w-7xl items-center px-4 py-16 sm:min-h-[560px] sm:px-6 lg:min-h-[640px] lg:px-8 lg:py-24">
         <div className="w-full">
           {slide.kind === "brand" ? (
             <div key={slideKey} className="hero-fade-in max-w-xl">
@@ -188,7 +205,7 @@ export function HeroCarousel({
             type="button"
             onClick={goPrev}
             aria-label="Previous slide"
-            className="absolute top-1/2 left-3 z-10 grid h-10 w-10 -translate-y-1/2 place-items-center rounded-full border border-border-strong bg-background/60 text-foreground backdrop-blur transition-colors hover:bg-background/90 sm:left-5"
+            className="hero-carousel-control absolute top-4 left-3 z-10 grid h-10 w-10 place-items-center rounded-full border border-border-strong bg-background/60 text-foreground backdrop-blur transition-colors hover:bg-background/90 sm:left-5"
           >
             <ChevronLeft aria-hidden className="h-5 w-5" />
           </button>
@@ -196,7 +213,7 @@ export function HeroCarousel({
             type="button"
             onClick={goNext}
             aria-label="Next slide"
-            className="absolute top-1/2 right-3 z-10 grid h-10 w-10 -translate-y-1/2 place-items-center rounded-full border border-border-strong bg-background/60 text-foreground backdrop-blur transition-colors hover:bg-background/90 sm:right-5"
+            className="hero-carousel-control absolute top-4 right-3 z-10 grid h-10 w-10 place-items-center rounded-full border border-border-strong bg-background/60 text-foreground backdrop-blur transition-colors hover:bg-background/90 sm:right-5"
           >
             <ChevronRight aria-hidden className="h-5 w-5" />
           </button>

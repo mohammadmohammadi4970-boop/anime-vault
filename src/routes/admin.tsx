@@ -131,6 +131,28 @@ function SignInScreen({ adminExists }: { adminExists: boolean | null }) {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
 
+  const sendPasswordReset = async () => {
+    setError(null);
+    setInfo(null);
+    const targetEmail = email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      setError("Enter a valid admin email first.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const { error: resetError } = await supabase.auth.resetPasswordForEmail(targetEmail, {
+        redirectTo: `${window.location.origin}/reset-password`,
+      });
+      if (resetError) setError(resetError.message);
+      else setInfo("If an account exists for that email, a password reset link is on its way.");
+    } catch {
+      setError("Could not send the reset email. Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const signIn = async () => {
     setBusy(true);
     setError(null);
@@ -215,6 +237,14 @@ function SignInScreen({ adminExists }: { adminExists: boolean | null }) {
           {busy ? "Please wait…" : mode === "signup" ? "Create admin account" : "Sign in"}
         </Btn>
       </form>
+
+      {mode === "signin" ? (
+        <div className="mt-3">
+          <Btn variant="ghost" disabled={busy} onClick={() => void sendPasswordReset()}>
+            {busy ? "Sending…" : "Forgot password?"}
+          </Btn>
+        </div>
+      ) : null}
 
       <button
         type="button"

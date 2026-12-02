@@ -1,6 +1,8 @@
 # Kuragawa Clips — Task Roadmap
 
 ## Complete
+- [x] Optimize mobile and desktop loading, image requests, public database reads and interaction smoothness
+- [x] Add admin password recovery email flow and a secure password reset page; identify the admin account email
 - [x] Small download button on clip cards
 - [x] Share controls on clip pages
 - [x] Load More on Browse

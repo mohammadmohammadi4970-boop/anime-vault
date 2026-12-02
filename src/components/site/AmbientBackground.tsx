@@ -18,7 +18,7 @@ export function AmbientBackground() {
   if (reduceMotion) return null;
 
   return (
-    <div aria-hidden className="pointer-events-none fixed inset-0 -z-50 overflow-hidden">
+    <div aria-hidden className="ambient-background pointer-events-none fixed inset-0 -z-50 overflow-hidden">
       <div className="hero-rays absolute inset-0 opacity-[0.12]" />
       {[...Array(10)].map((_, i) => (
         <span

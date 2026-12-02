@@ -61,17 +61,41 @@ type CategoryRow = {
 };
 
 const FALLBACK_IMAGE = "/seed/clip-1.jpg";
+const PUBLIC_CACHE_TTL_MS = 10_000;
+const publicCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
+
+/** Short-lived cache for identical public reads; it contains no user data. */
+function cachedPublic<T>(key: string, load: () => Promise<T>): Promise<T> {
+  const now = Date.now();
+  for (const [cachedKey, entry] of publicCache) {
+    if (entry.expiresAt <= now) publicCache.delete(cachedKey);
+  }
+  const cached = publicCache.get(key);
+  if (cached && cached.expiresAt > now) return cached.promise as Promise<T>;
+
+  const promise = Promise.resolve()
+    .then(load)
+    .catch((error: unknown) => {
+      if (publicCache.get(key)?.promise === promise) publicCache.delete(key);
+      throw error;
+    });
+  publicCache.set(key, { expiresAt: now + PUBLIC_CACHE_TTL_MS, promise });
+  return promise;
+}
+
+const CLIP_LIST_COLUMNS =
+  "id,title,slug,anime_id,category_id,character,character_aliases,anime_aliases,season,episode,tags,thumbnail_url,duration,resolution,format,download_url,download_count,youtube_url,published,created_at,updated_at";
+const CLIP_DETAIL_COLUMNS = `${CLIP_LIST_COLUMNS},description,screenshot_urls`;
 
 /** Slug lookup maps, resolved per request (cheap: both tables are small). */
 async function slugMaps() {
-  const [{ data: anime }, { data: categories }] = await Promise.all([
-    publicDb.from("anime").select("id, slug, name, aliases"),
-    publicDb.from("categories").select("id, slug, name"),
-  ]);
-  return {
-    animeById: new Map((anime ?? []).map((a) => [a.id, a])),
-    categoryById: new Map((categories ?? []).map((c) => [c.id, c])),
-  };
+  return cachedPublic("slug-maps", async () => {
+    const [anime, categories] = await Promise.all([listAnime(), listCategories()]);
+    return {
+      animeById: new Map(anime.map((a) => [a.id, a])),
+      categoryById: new Map(categories.map((c) => [c.id, c])),
+    };
+  });
 }
 
 function toClip(
@@ -135,87 +159,128 @@ export function searchHaystack(clip: Clip, anime?: Anime): string {
 }
 
 export async function listAnime(): Promise<Anime[]> {
-  const { data } = await publicDb.from("anime").select("*").order("name");
-  return ((data ?? []) as AnimeRow[]).map(toAnime);
+  return cachedPublic("anime", async () => {
+    const { data } = await publicDb
+      .from("anime")
+      .select("id,name,slug,aliases,description,image_url,created_at,updated_at")
+      .order("name");
+    return ((data ?? []) as AnimeRow[]).map(toAnime);
+  });
 }
 
 export async function getAnime(slug: string): Promise<Anime | undefined> {
-  const { data } = await publicDb.from("anime").select("*").eq("slug", slug).maybeSingle();
-  return data ? toAnime(data as AnimeRow) : undefined;
+  return cachedPublic(`anime:${slug}`, async () => {
+    const { data } = await publicDb
+      .from("anime")
+      .select("id,name,slug,aliases,description,image_url,created_at,updated_at")
+      .eq("slug", slug)
+      .maybeSingle();
+    return data ? toAnime(data as AnimeRow) : undefined;
+  });
 }
 
 export async function listCategories(): Promise<Category[]> {
-  const { data } = await publicDb.from("categories").select("*").order("name");
-  return ((data ?? []) as CategoryRow[]).map((c) => ({
-    id: c.id,
-    name: c.name,
-    slug: c.slug,
-    description: c.description ?? "",
-  }));
+  return cachedPublic("categories", async () => {
+    const { data } = await publicDb
+      .from("categories")
+      .select("id,name,slug,description")
+      .order("name");
+    return ((data ?? []) as CategoryRow[]).map((c) => ({
+      id: c.id,
+      name: c.name,
+      slug: c.slug,
+      description: c.description ?? "",
+    }));
+  });
 }
 
-async function publishedRows(): Promise<ClipRow[]> {
-  const { data } = await publicDb
-    .from("clips")
-    .select("*")
-    .eq("published", true)
-    .order("created_at", { ascending: false });
-  return (data ?? []) as ClipRow[];
+async function publishedFilterRows(): Promise<Array<{ character: string | null; resolution: string }>> {
+  return cachedPublic("published-filter-values", async () => {
+    const { data } = await publicDb
+      .from("clips")
+      .select("character,resolution")
+      .eq("published", true);
+    return (data ?? []) as Array<{ character: string | null; resolution: string }>;
+  });
 }
 
 export async function listCharacters(): Promise<string[]> {
-  const rows = await publishedRows();
+  const rows = await publishedFilterRows();
   return Array.from(new Set(rows.map((r) => r.character).filter(Boolean) as string[])).sort();
 }
 
 export async function listQualities(): Promise<string[]> {
-  const rows = await publishedRows();
+  const rows = await publishedFilterRows();
   return Array.from(new Set(rows.map((r) => r.resolution)));
 }
 
 export async function listClips(query: ClipQuery = {}): Promise<Clip[]> {
-  const { animeById, categoryById } = await slugMaps();
-
-  let rows: ClipRow[];
   const term = query.search?.trim();
-  if (term) {
-    const { data } = await publicDb.rpc("search_clips", { q: term });
-    rows = ((data ?? []) as ClipRow[]).filter((r) => r.published);
-  } else {
-    rows = await publishedRows();
-  }
+  const cacheKey = term ? null : `clips:${JSON.stringify(query)}`;
+  const load = async () => {
+    const { animeById, categoryById } = await slugMaps();
+    let rows: ClipRow[];
+    if (term) {
+      const { data } = await publicDb.rpc("search_clips", { q: term });
+      rows = ((data ?? []) as ClipRow[]).filter((r) => r.published);
+    } else {
+      let request = publicDb.from("clips").select(CLIP_LIST_COLUMNS).eq("published", true);
+      if (query.anime) {
+        const match = Array.from(animeById.entries()).find(([, anime]) => anime.slug === query.anime);
+        if (!match) return [];
+        request = request.eq("anime_id", match[0]);
+      }
+      if (query.character) request = request.eq("character", query.character);
+      if (query.category) {
+        const match = Array.from(categoryById.entries()).find(([, category]) => category.slug === query.category);
+        if (!match) return [];
+        request = request.eq("category_id", match[0]);
+      }
+      if (query.quality) request = request.eq("resolution", query.quality);
+      const sort = query.sort ?? "newest";
+      request = request.order(sort === "az" ? "title" : "created_at", {
+        ascending: sort === "oldest" || sort === "az",
+      });
+      if (query.limit) request = request.limit(query.limit);
+      const { data } = await request;
+      rows = (data ?? []) as ClipRow[];
+    }
 
-  let result = rows.map((r) => toClip(r, animeById, categoryById));
+    let result = rows.map((r) => toClip(r, animeById, categoryById));
+    if (query.anime) result = result.filter((c) => c.animeSlug === query.anime);
+    if (query.character) result = result.filter((c) => c.character === query.character);
+    if (query.category) result = result.filter((c) => c.categorySlug === query.category);
+    if (query.quality) result = result.filter((c) => c.resolution === query.quality);
 
-  if (query.anime) result = result.filter((c) => c.animeSlug === query.anime);
-  if (query.character) result = result.filter((c) => c.character === query.character);
-  if (query.category) result = result.filter((c) => c.categorySlug === query.category);
-  if (query.quality) result = result.filter((c) => c.resolution === query.quality);
-
-  switch (query.sort ?? "newest") {
-    case "oldest":
-      result = [...result].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      break;
-    case "az":
-      result = [...result].sort((a, b) => a.title.localeCompare(b.title));
-      break;
-    default:
-      result = [...result].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }
-
-  return query.limit ? result.slice(0, query.limit) : result;
+    if (term || query.limit) {
+      switch (query.sort ?? "newest") {
+        case "oldest":
+          result = [...result].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+          break;
+        case "az":
+          result = [...result].sort((a, b) => a.title.localeCompare(b.title));
+          break;
+        default:
+          result = [...result].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      }
+    }
+    return query.limit ? result.slice(0, query.limit) : result;
+  };
+  return cacheKey ? cachedPublic(cacheKey, load) : load();
 }
 
 export async function getClip(slug: string): Promise<Clip | undefined> {
-  const { data } = await publicDb
-    .from("clips")
-    .select("*")
-    .eq("slug", slug)
-    .eq("published", true)
-    .maybeSingle();
-  if (!data) return undefined;
-  const { animeById, categoryById } = await slugMaps();
-  return toClip(data as ClipRow, animeById, categoryById);
+  return cachedPublic(`clip:${slug}`, async () => {
+    const { data } = await publicDb
+      .from("clips")
+      .select(CLIP_DETAIL_COLUMNS)
+      .eq("slug", slug)
+      .eq("published", true)
+      .maybeSingle();
+    if (!data) return undefined;
+    const { animeById, categoryById } = await slugMaps();
+    return toClip(data as ClipRow, animeById, categoryById);
+  });
 }
 
 export async function relatedClips(clip: Clip, limit = 4): Promise<Clip[]> {
@@ -267,11 +332,17 @@ export function groupByEpisode(
 }
 
 export async function animeWithCounts(): Promise<Array<Anime & { clipCount: number }>> {
-  const [anime, clips] = await Promise.all([listAnime(), listClips()]);
-  return anime.map((a) => ({
-    ...a,
-    clipCount: clips.filter((c) => c.animeSlug === a.slug).length,
-  }));
+  return cachedPublic("anime-with-counts", async () => {
+    const [anime, { data }] = await Promise.all([
+      listAnime(),
+      publicDb.from("clips").select("anime_id").eq("published", true),
+    ]);
+    const counts = new Map<string, number>();
+    for (const row of data ?? []) {
+      if (row.anime_id) counts.set(row.anime_id, (counts.get(row.anime_id) ?? 0) + 1);
+    }
+    return anime.map((a) => ({ ...a, clipCount: counts.get(a.id) ?? 0 }));
+  });
 }
 
 /** Site-wide totals for the homepage stats bar. Real counts, not placeholders. */
@@ -280,35 +351,64 @@ export async function libraryStats(): Promise<{
   totalAnime: number;
   qualities: string[];
 }> {
-  const [clips, anime] = await Promise.all([listClips(), listAnime()]);
-  const qualities = [...new Set(clips.map((c) => c.resolution).filter(Boolean))];
-  return { totalClips: clips.length, totalAnime: anime.length, qualities };
+  return cachedPublic("library-stats", async () => {
+    const [clips, anime, rows] = await Promise.all([
+      publicDb.from("clips").select("id", { count: "exact", head: true }).eq("published", true),
+      publicDb.from("anime").select("id", { count: "exact", head: true }),
+      publishedFilterRows(),
+    ]);
+    const qualities = [...new Set(rows.map((row) => row.resolution).filter(Boolean))];
+    return { totalClips: clips.count ?? 0, totalAnime: anime.count ?? 0, qualities };
+  });
 }
 
 /** Clips ranked by real download-button clicks. Only returns clips that have
  * actually been downloaded at least once, so the homepage never shows a
  * "Popular" section built on fake/zeroed data. */
 export async function popularClips(limit = 5): Promise<Clip[]> {
-  const clips = await listClips();
-  return clips
-    .filter((c) => c.downloadCount > 0)
-    .sort((a, b) => b.downloadCount - a.downloadCount)
-    .slice(0, limit);
+  return cachedPublic(`popular-clips:${limit}`, async () => {
+    const [{ data }, { animeById, categoryById }] = await Promise.all([
+      publicDb
+        .from("clips")
+        .select(CLIP_LIST_COLUMNS)
+        .eq("published", true)
+        .gt("download_count", 0)
+        .order("download_count", { ascending: false })
+        .limit(limit),
+      slugMaps(),
+    ]);
+    return ((data ?? []) as ClipRow[]).map((row) => toClip(row, animeById, categoryById));
+  });
 }
 
 export async function categoriesWithCounts(): Promise<Array<Category & { clipCount: number }>> {
-  const [categories, clips] = await Promise.all([listCategories(), listClips()]);
-  return categories.map((c) => ({
-    ...c,
-    clipCount: clips.filter((clip) => clip.categorySlug === c.slug).length,
-  }));
+  return cachedPublic("categories-with-counts", async () => {
+    const [categories, { data }] = await Promise.all([
+      listCategories(),
+      publicDb.from("clips").select("category_id").eq("published", true),
+    ]);
+    const counts = new Map<string, number>();
+    for (const row of data ?? []) {
+      if (row.category_id) counts.set(row.category_id, (counts.get(row.category_id) ?? 0) + 1);
+    }
+    return categories.map((category) => ({
+      ...category,
+      clipCount: counts.get(category.id) ?? 0,
+    }));
+  });
 }
 
 /* ---------------------------------- CMS ---------------------------------- */
 
 async function content<T>(key: string, fallback: T): Promise<T> {
-  const { data } = await publicDb.from("site_content").select("value").eq("key", key).maybeSingle();
-  return { ...fallback, ...((data?.value as Partial<T>) ?? {}) };
+  return cachedPublic(`content:${key}`, async () => {
+    const { data } = await publicDb
+      .from("site_content")
+      .select("value")
+      .eq("key", key)
+      .maybeSingle();
+    return { ...fallback, ...((data?.value as Partial<T>) ?? {}) };
+  });
 }
 
 export async function homepageContent(): Promise<HomepageContent> {
@@ -345,15 +445,19 @@ export async function footerContent(): Promise<FooterContent> {
 
 /** Popular search chips — editable in the admin dashboard. */
 export async function popularSearches(): Promise<string[]> {
-  const home = await homepageContent();
-  if (home.popularSearches.length > 0) return home.popularSearches;
-  const clips = await listClips();
-  const counts = new Map<string, number>();
-  for (const c of clips) for (const t of c.tags) counts.set(t, (counts.get(t) ?? 0) + 1);
-  return Array.from(counts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 8)
-    .map(([tag]) => tag);
+  return cachedPublic("popular-searches", async () => {
+    const home = await homepageContent();
+    if (home.popularSearches.length > 0) return home.popularSearches;
+    const { data } = await publicDb.from("clips").select("tags").eq("published", true);
+    const counts = new Map<string, number>();
+    for (const row of data ?? []) for (const tag of row.tags ?? []) {
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([tag]) => tag);
+  });
 }
 
 export function formatDuration(seconds: number): string {

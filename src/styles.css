@@ -199,3 +199,30 @@
     animation: none !important;
   }
 }
+
+@media (max-width: 767px) {
+  .ambient-background,
+  .hero-rays,
+  .hero-particle {
+    display: none !important;
+  }
+}
+
+@media (hover: none) {
+  .clip-card {
+    transition: none;
+  }
+
+  .clip-card:hover {
+    transform: none;
+    box-shadow: none;
+  }
+
+  .clip-card img {
+    transition: none;
+  }
+
+  .clip-card-download {
+    opacity: 1;
+  }
+}
